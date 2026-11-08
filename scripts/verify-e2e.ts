@@ -13,7 +13,7 @@
 //  3. server-backed suites against that server via CALDAV_BASE:
 //     verify, offer-flow, verify-recurrence
 //  4. self-contained suites (they spawn their own servers on ephemeral
-//     ports): verify-scheduling, verify-admin, verify-offer-dedupe, verify-oidc
+//     ports): verify-scheduling, verify-admin, verify-driver-write, verify-offer-dedupe, verify-oidc
 //  5. per-suite PASS/FAIL counts + total; exit 1 if any suite fails
 //  6. stop the server, remove the temp dir
 //
@@ -40,6 +40,7 @@ const SUITES: Suite[] = [
   { name: "verify-recurrence", script: "dist/scripts/verify-recurrence.js", kind: "server" },
   { name: "verify-scheduling", script: "dist/scripts/verify-scheduling.js", kind: "self" },
   { name: "verify-admin", script: "dist/scripts/verify-admin.js", kind: "self" },
+  { name: "verify-driver-write", script: "dist/scripts/verify-driver-write.js", kind: "self" },
   { name: "verify-offer-dedupe", script: "dist/scripts/verify-offer-dedupe.js", kind: "self" },
   { name: "verify-oidc", script: "dist/scripts/verify-oidc.js", kind: "self" },
 ];

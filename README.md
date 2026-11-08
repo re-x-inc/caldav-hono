@@ -92,9 +92,22 @@ gets `avail` readable by every ops; emp/drv read every ops stage
 calendar. This set models a request -> booked -> dispatched workflow
 and is only the starting point the server ships with: the calendars are
 ordinary CalDAV collections, so they can be renamed, removed or
-re-granted through the admin plane and the protocol. Operators are not
-made writers of a driver's default calendar: offers reach drivers
-through scheduling delivery.
+re-granted through the admin plane and the protocol. Operators (`ops`)
+are not made writers of a driver's default calendar: offers reach
+drivers through scheduling delivery.
+
+`svc-xxx` is a server-side writer account (e.g. for daiko-server): it
+owns only `default` + `inbox` and is made a writer of every active
+driver's `default` calendar (and nothing else) when it is created, or
+when a driver is created later. Its write access is confined by a
+file-name prefix (`daiko-offer-`, override with `CALDAV_SVC_PREFIX`):
+PUT/DELETE/MOVE of any other file name, or a PUT whose UID does not start
+with the prefix, is 403, so it cannot overwrite or delete the driver's
+own events. `PUT /admin/calendars/:owner/:cal/acl/:u` accepts an optional
+`prefix` for any writer (a svc writer always gets one). Write implies
+read: a writer can read the whole calendar. Non-owner writes are refused
+while the calendar owner is disabled, and each non-owner PUT/DELETE/MOVE
+is logged as one `audit` line on stdout.
 
 ## Implemented subset
 

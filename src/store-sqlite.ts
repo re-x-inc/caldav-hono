@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS calendars (
 CREATE TABLE IF NOT EXISTS calendar_acl (
   owner TEXT NOT NULL, cal_id TEXT NOT NULL, username TEXT NOT NULL,
   access TEXT NOT NULL CHECK (access IN ('read','write')),
+  prefix TEXT,
   PRIMARY KEY (owner, cal_id, username)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -105,6 +106,7 @@ function db(): DatabaseSync {
   d.exec("PRAGMA busy_timeout=5000");
   d.exec(SCHEMA);
   upgradePrincipalsTable(d);
+  upgradeAclTable(d);
   dbInstance = d;
   seedPrincipalsFromFile();
   // Empty DB in a data dir that still holds the file-store layout: import
@@ -146,6 +148,12 @@ function upgradePrincipalsTable(d: DatabaseSync): void {
   // Deleted usernames are remembered so ID allocation never hands a
   // number out twice (old ATTENDEE lines and journals may still name it).
   d.exec("CREATE TABLE IF NOT EXISTS principal_tombstones (username TEXT PRIMARY KEY, deleted_at TEXT NOT NULL)");
+}
+
+// Databases created before writer file-name prefixes have no prefix column.
+function upgradeAclTable(d: DatabaseSync): void {
+  const cols = (d.prepare("PRAGMA table_info(calendar_acl)").all() as unknown as { name: string }[]).map((c) => c.name);
+  if (!cols.includes("prefix")) d.exec("ALTER TABLE calendar_acl ADD COLUMN prefix TEXT");
 }
 
 // --- principals ----------------------------------------------------------------
@@ -324,9 +332,12 @@ interface CalRow {
 
 function metaOf(d: DatabaseSync, row: CalRow): CalendarMeta {
   const acl = d.prepare(
-    "SELECT username, access FROM calendar_acl WHERE owner=? AND cal_id=? ORDER BY username",
-  ).all(row.owner, row.id) as unknown as { username: string; access: string }[];
+    "SELECT username, access, prefix FROM calendar_acl WHERE owner=? AND cal_id=? ORDER BY username",
+  ).all(row.owner, row.id) as unknown as { username: string; access: string; prefix: string | null }[];
+  const writerPrefixes: Record<string, string> = {};
+  for (const a of acl) if (a.access === "write" && a.prefix) writerPrefixes[a.username] = a.prefix;
   return {
+    writerPrefixes,
     id: row.id, owner: row.owner, displayname: row.displayname,
     color: row.color, seq: row.seq,
     readers: acl.filter((a) => a.access === "read").map((a) => a.username),
@@ -337,10 +348,10 @@ function metaOf(d: DatabaseSync, row: CalRow): CalendarMeta {
 function writeAcl(d: DatabaseSync, meta: CalendarMeta): void {
   d.prepare("DELETE FROM calendar_acl WHERE owner=? AND cal_id=?").run(meta.owner, meta.id);
   const ins = d.prepare(
-    "INSERT INTO calendar_acl(owner,cal_id,username,access) VALUES(?,?,?,?)",
+    "INSERT INTO calendar_acl(owner,cal_id,username,access,prefix) VALUES(?,?,?,?,?)",
   );
-  for (const u of meta.readers) ins.run(meta.owner, meta.id, u, "read");
-  for (const u of meta.writers) ins.run(meta.owner, meta.id, u, "write");
+  for (const u of meta.readers) ins.run(meta.owner, meta.id, u, "read", null);
+  for (const u of meta.writers) ins.run(meta.owner, meta.id, u, "write", meta.writerPrefixes?.[u] ?? null);
 }
 
 export function getCalendar(owner: string, calId: string): CalendarMeta | null {

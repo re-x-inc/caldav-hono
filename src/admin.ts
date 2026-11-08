@@ -34,7 +34,7 @@ import type { Context } from "hono";
 import { generatePassword, hashPassword, type Account } from "./auth.js";
 import { isAdminToken, oidcAdminConfigured, verifyBearer } from "./oidc.js";
 import {
-  KINDS, USERNAME_RE, allocateUsername, defaultEmail, kindOf, provisionPrincipal,
+  KINDS, SVC_FILE_PREFIX, USERNAME_RE, allocateUsername, defaultEmail, kindOf, provisionPrincipal,
   type PrincipalKind,
 } from "./provision.js";
 import { getCalendar, listCalendars, storeBackend, updateCalendar, type CalendarMeta } from "./store.js";
@@ -102,7 +102,7 @@ function publicView(a: Account) {
 function calendarView(m: CalendarMeta) {
   return {
     owner: m.owner, id: m.id, displayname: m.displayname, color: m.color,
-    readers: m.readers, writers: m.writers, seq: m.seq,
+    readers: m.readers, writers: m.writers, writerPrefixes: m.writerPrefixes ?? {}, seq: m.seq,
   };
 }
 
@@ -154,7 +154,7 @@ export function createAdminApp(): Hono {
     let username = optStr(body.username);
     const kind = optStr(body.kind) as PrincipalKind | undefined;
     if (username) {
-      if (!USERNAME_RE.test(username)) return fail(c, 400, "username must look like ops-001 / emp-001 / drv-001");
+      if (!USERNAME_RE.test(username)) return fail(c, 400, "username must look like ops-001 / emp-001 / drv-001 / svc-001");
     } else {
       if (!kind || !KINDS.includes(kind)) return fail(c, 400, `kind must be one of ${KINDS.join(", ")} (or give username)`);
       username = allocateUsername(kind, sqlite.knownUsernames());
@@ -219,7 +219,12 @@ export function createAdminApp(): Hono {
   app.post("/principals/:u/enable", (c) => {
     const bad = requireSqlite(c); if (bad) return bad;
     const updated = sqlite.updatePrincipal(c.req.param("u"), { status: "active" });
-    return updated ? c.json({ principal: publicView(updated) }) : fail(c, 404, "no such principal");
+    if (!updated) return fail(c, 404, "no such principal");
+    // Grants are only handed to active accounts; catch up on what was
+    // missed while stopped (additive, idempotent).
+    const k = kindOf(updated.username);
+    if (k === "svc" || k === "drv") provisionPrincipal(updated);
+    return c.json({ principal: publicView(updated) });
   });
 
   app.post("/principals/:u/password", (c) => {
@@ -256,10 +261,19 @@ export function createAdminApp(): Hono {
     const u = c.req.param("u");
     if (!sqlite.getPrincipal(u)) return fail(c, 404, "no such principal");
     if (u === meta.owner) return fail(c, 400, "owner already has full access");
-    const access = optStr((await bodyOf(c)).access);
+    const aclBody = await bodyOf(c);
+    const access = optStr(aclBody.access);
     if (access !== "read" && access !== "write") return fail(c, 400, 'access must be "read" or "write"');
     meta.readers = meta.readers.filter((x) => x !== u);
     meta.writers = meta.writers.filter((x) => x !== u);
+    const prefixIn = optStr(aclBody.prefix);
+    if (prefixIn !== undefined && (prefixIn.includes("/") || prefixIn.length > 100)) return fail(c, 400, "prefix must not contain / (max 100 chars)");
+    // A svc writer is always confined; others only if a prefix is given.
+    const prefix = access === "write" ? (prefixIn || (kindOf(u) === "svc" ? SVC_FILE_PREFIX : "")) : "";
+    const prefixes = { ...(meta.writerPrefixes ?? {}) };
+    delete prefixes[u];
+    if (prefix) prefixes[u] = prefix;
+    meta.writerPrefixes = prefixes;
     if (access === "read") meta.readers = [...meta.readers, u].sort();
     else meta.writers = [...meta.writers, u].sort();
     updateCalendar(meta);
@@ -273,6 +287,7 @@ export function createAdminApp(): Hono {
     const u = c.req.param("u");
     meta.readers = meta.readers.filter((x) => x !== u);
     meta.writers = meta.writers.filter((x) => x !== u);
+    if (meta.writerPrefixes) delete meta.writerPrefixes[u];
     updateCalendar(meta);
     return c.json({ calendar: calendarView(meta) });
   });

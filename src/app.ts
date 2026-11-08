@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { createAdminApp } from "./admin.js";
-import { accessTo, authenticateBasic, isDisabled, loadAccounts, type Account } from "./auth.js";
+import { accessTo, authenticateBasic, findAccount, isDisabled, loadAccounts, writerPrefix, type Account } from "./auth.js";
 import { authenticateBearer, oidcEnabled } from "./oidc.js";
 import { firstUid, parseCalendar, parseICalDate } from "./ical.js";
 import {
@@ -235,12 +235,25 @@ function checkPreconditions(c: Context, currentEtag: string | null): boolean {
   return true;
 }
 
-function requireCalendar(c: Context, account: Account, info: { user: string; calId: string }, needWrite: boolean) {
+// `file` (write operations on an event resource) is checked against the
+// writer's file-name prefix. A non-owner write is refused while the
+// calendar's owner is disabled.
+function requireCalendar(c: Context, account: Account, info: { user: string; calId: string }, needWrite: boolean, file?: string) {
   const meta = getCalendar(info.user, info.calId);
   if (!meta) return { error: c.body(null, 404) };
   const access = accessTo(meta, account.username);
   if (!access || (needWrite && access === "read")) {
     return { error: xml(c, davError("<D:need-privileges/>"), 403) };
+  }
+  if (needWrite && access === "write") {
+    const owner = findAccount(meta.owner);
+    if (owner && isDisabled(owner)) {
+      return { error: xml(c, davError("<D:need-privileges/>", "calendar owner is disabled"), 403) };
+    }
+    const prefix = writerPrefix(meta, account.username);
+    if (prefix && file !== undefined && !file.startsWith(prefix)) {
+      return { error: xml(c, davError("<D:need-privileges/>", `writer is limited to files starting with ${prefix}`), 403) };
+    }
   }
   return { meta };
 }
@@ -248,10 +261,14 @@ function requireCalendar(c: Context, account: Account, info: { user: string; cal
 function handlePut(c: Context, account: Account, info: PathInfo, body: string) {
   if (info.kind !== "event") return c.body(null, 409);
   if (!info.file.endsWith(".ics") || info.file.includes("/")) return c.body("event file must end with .ics", 400);
-  const { meta, error } = requireCalendar(c, account, info, true);
+  const { meta, error } = requireCalendar(c, account, info, true, info.file);
   if (error || !meta) return error;
   if (!body.includes("BEGIN:VCALENDAR") || !firstUid(body)) {
     return xml(c, davError("<C:valid-calendar-data/>", "VCALENDAR with UID required"), 403);
+  }
+  const wp = writerPrefix(meta, account.username);
+  if (wp && !(firstUid(body) as string).startsWith(wp)) {
+    return xml(c, davError("<D:need-privileges/>", `writer UID must start with ${wp}`), 403);
   }
   const existing = getEvent(meta, info.file);
   if (!checkPreconditions(c, existing?.etag ?? null)) return c.body(null, 412);
@@ -292,7 +309,7 @@ function handleDelete(c: Context, account: Account, info: PathInfo) {
     return c.body(null, 204);
   }
   if (info.kind !== "event") return c.body(null, 404);
-  const { meta, error } = requireCalendar(c, account, info, true);
+  const { meta, error } = requireCalendar(c, account, info, true, info.file);
   if (error || !meta) return error;
   const ev = getEvent(meta, info.file);
   if (!ev) return c.body(null, 404);
@@ -314,9 +331,9 @@ function handleMove(c: Context, account: Account, info: PathInfo) {
   }
   const dest = parsePath(destPath);
   if (dest.kind !== "event") return c.body("invalid Destination", 400);
-  const src = requireCalendar(c, account, info, true);
+  const src = requireCalendar(c, account, info, true, info.file);
   if (src.error || !src.meta) return src.error;
-  const dst = requireCalendar(c, account, dest, true);
+  const dst = requireCalendar(c, account, dest, true, dest.file);
   if (dst.error || !dst.meta) return dst.error;
   const ev = getEvent(src.meta, info.file);
   if (!ev) return c.body(null, 404);
@@ -487,19 +504,32 @@ export function createApp(): Hono {
     // Note: PROPFIND returns the full useful prop set regardless of the
     // requested subset. Valid for allprop-style clients; strict prop
     // filtering is a next-stage item (see README).
-    switch (method) {
-      case "PROPFIND": return handlePropfind(c, account, info, body);
-      case "MKCALENDAR": return handleMkcalendar(c, account, info, body);
-      case "MKCOL": return handleMkcalendar(c, account, info, body);
-      case "PROPPATCH": return handleProppatch(c, account, info, body);
-      case "PUT": return handlePut(c, account, info, body);
-      case "GET": return handleGet(c, account, info, false);
-      case "HEAD": return handleGet(c, account, info, true);
-      case "DELETE": return handleDelete(c, account, info);
-      case "MOVE": return handleMove(c, account, info);
-      case "REPORT": return handleReport(c, account, info, body);
-      default: return c.body(null, 405, { Allow: ALLOW, DAV: DAV_HEADER });
+    const route = () => {
+      switch (method) {
+        case "PROPFIND": return handlePropfind(c, account, info, body);
+        case "MKCALENDAR": return handleMkcalendar(c, account, info, body);
+        case "MKCOL": return handleMkcalendar(c, account, info, body);
+        case "PROPPATCH": return handleProppatch(c, account, info, body);
+        case "PUT": return handlePut(c, account, info, body);
+        case "GET": return handleGet(c, account, info, false);
+        case "HEAD": return handleGet(c, account, info, true);
+        case "DELETE": return handleDelete(c, account, info);
+        case "MOVE": return handleMove(c, account, info);
+        case "REPORT": return handleReport(c, account, info, body);
+        default: return c.body(null, 405, { Allow: ALLOW, DAV: DAV_HEADER });
+      }
+    };
+    const res = route();
+    // Minimal audit: writes into someone else's calendar, one line each.
+    if ((method === "PUT" || method === "DELETE" || method === "MOVE") &&
+        info.kind === "event" && info.user !== account.username) {
+      const dest = method === "MOVE" ? ` dest=${c.req.header("Destination") ?? "-"}` : "";
+      console.log(
+        `[caldav-hono] audit ${new Date().toISOString()} actor=${account.username} ` +
+        `${method} /calendars/${info.user}/${info.calId}/${info.file}${dest} -> ${res.status}`,
+      );
     }
+    return res;
   });
   return app;
 }

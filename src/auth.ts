@@ -91,3 +91,10 @@ export function accessTo(meta: CalendarMeta, username: string): Access {
   if (meta.readers.includes(username)) return "read";
   return null;
 }
+
+// Non-owner writer restricted to a file-name prefix (null = unrestricted,
+// also for owner/readers).
+export function writerPrefix(meta: CalendarMeta, username: string): string | null {
+  if (meta.owner === username || !meta.writers.includes(username)) return null;
+  return meta.writerPrefixes?.[username] || null;
+}
