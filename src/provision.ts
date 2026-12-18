@@ -5,6 +5,9 @@
 //   emp-xxx  employee: default + inbox, reads every ops stage calendar
 //   drv-xxx  contractor/driver: default + avail (read by every ops) +
 //            inbox, reads every ops stage calendar
+//   res-xxx  resource (room / equipment): no login. default (the booking
+//            calendar, readable by every non-resource principal) + inbox.
+//            Behaviour lives in resource.ts / the resources table.
 //   svc-xxx  server-side writer (e.g. daiko-server): default + inbox only,
 //            no stage/avail grants. It is made a writer of every driver's
 //            default calendar (and only that), limited to files and UIDs
@@ -20,10 +23,10 @@ import {
   createCalendar, getCalendar, listCalendars, updateCalendar, type CalendarMeta,
 } from "./store.js";
 
-export type PrincipalKind = "ops" | "emp" | "drv" | "svc";
-export const KINDS: PrincipalKind[] = ["ops", "emp", "drv", "svc"];
+export type PrincipalKind = "ops" | "emp" | "drv" | "svc" | "res";
+export const KINDS: PrincipalKind[] = ["ops", "emp", "drv", "svc", "res"];
 
-export const USERNAME_RE = /^(ops|emp|drv|svc)-(\d{3,})$/;
+export const USERNAME_RE = /^(ops|emp|drv|svc|res)-(\d{3,})$/;
 
 // File-name / UID prefix a svc writer is confined to on a driver's calendar.
 export const SVC_FILE_PREFIX = process.env.CALDAV_SVC_PREFIX?.trim() || "daiko-offer-";
@@ -102,6 +105,17 @@ export function provisionPrincipal(account: Account): ProvisionResult {
   owned.push("default");
   ensureInbox(me);
   owned.push("inbox");
+
+  if (kind === "res") {
+    const def = getCalendar(me, "default");
+    if (def) for (const u of activeUsernames().filter((x) => kindOf(x) !== "res" && x !== me)) addReader(def, u);
+    return { owned, granted };
+  }
+  // Everyone else can read (free-busy / bookings of) every resource calendar.
+  for (const r of activeUsernames("res")) {
+    const def = getCalendar(r, "default");
+    if (def) { addReader(def, me); granted.push(`${r}/default`); }
+  }
 
   const allOps = activeUsernames("ops").filter((u) => u !== me);
   const allStaff = [...activeUsernames("emp"), ...activeUsernames("drv")].filter((u) => u !== me);

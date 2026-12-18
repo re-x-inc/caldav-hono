@@ -20,6 +20,12 @@
 //   POST   /admin/principals/:u/password -> {password}   (issue / reset)
 //   POST   /admin/principals/:u/provision -> {provision} (initial calendar set, idempotent)
 //   DELETE /admin/principals/:u         (principal + owned calendars + grants)
+//   GET    /admin/resources
+//   PUT    /admin/resources/:u   {cutype: ROOM|RESOURCE, displayName?, capacity?, location?, features?,
+//                                 approval?: none|approver, approver?, reservableBy?: ["*"|username], maxMinutes?, assetId?}
+//                                 creates the res-NNN principal (no login) + its booking calendar when absent
+//   DELETE /admin/resources/:u   (resource row only; the principal stays)
+//   POST   /admin/resources/:u/bookings/:uid/approve | /decline   (approval=approver)
 //   GET    /admin/principals/:u/calendars
 //   PUT    /admin/calendars/:owner/:cal/acl/:u   {access: "read"|"write"}
 //   DELETE /admin/calendars/:owner/:cal/acl/:u
@@ -37,6 +43,7 @@ import {
   KINDS, SVC_FILE_PREFIX, USERNAME_RE, allocateUsername, defaultEmail, kindOf, provisionPrincipal,
   type PrincipalKind,
 } from "./provision.js";
+import { resolveBooking } from "./scheduling.js";
 import { getCalendar, listCalendars, storeBackend, updateCalendar, type CalendarMeta } from "./store.js";
 import * as sqlite from "./store-sqlite.js";
 
@@ -292,6 +299,60 @@ export function createAdminApp(): Hono {
     return c.json({ calendar: calendarView(meta) });
   });
 
+  // --- resources (rooms / equipment) ---------------------------------------------------
+  const resView = (r: sqlite.ResourceRow) => ({ ...r, type: r.cutype === "ROOM" ? "location" : "resource" });
+
+  app.get("/resources", (c) => {
+    const bad = requireSqlite(c); if (bad) return bad;
+    return c.json({ resources: sqlite.listResources().map(resView) });
+  });
+
+  app.put("/resources/:u", async (c) => {
+    const bad = requireSqlite(c); if (bad) return bad;
+    const username = c.req.param("u");
+    if (!/^res-\d{3,}$/.test(username)) return fail(c, 400, "resource username must look like res-001");
+    const body = await bodyOf(c);
+    const cutype = optStr(body.cutype) ?? "ROOM";
+    if (cutype !== "ROOM" && cutype !== "RESOURCE") return fail(c, 400, "cutype must be ROOM or RESOURCE");
+    const approval = optStr(body.approval) ?? "none";
+    if (approval !== "none" && approval !== "approver") return fail(c, 400, "approval must be none or approver");
+    const approver = optStr(body.approver) ?? null;
+    if (approval === "approver" && !(approver && sqlite.getPrincipal(approver))) return fail(c, 400, "approval=approver needs an existing approver principal");
+    let account = sqlite.getPrincipal(username);
+    if (!account) {
+      const email = optStr(body.email) || defaultEmail(username);
+      if (sqlite.listPrincipals().some((a) => (a.email ?? "").toLowerCase() === email.toLowerCase())) return fail(c, 409, "email already used");
+      account = sqlite.createPrincipal({ username, email, displayName: optStr(body.displayName) || username, passwordHash: null, status: "active", oidcSubject: null });
+    }
+    const existingRes = sqlite.getResource(username);
+    const row = sqlite.putResource({
+      username, address: `mailto:${(account.email ?? "").toLowerCase()}`, cutype,
+      capacity: typeof body.capacity === "number" ? body.capacity : (existingRes?.capacity ?? null),
+      location: optStr(body.location) ?? existingRes?.location ?? null,
+      features: Array.isArray(body.features) ? body.features.map(String) : (existingRes?.features ?? []),
+      approval, approver,
+      reservableBy: Array.isArray(body.reservableBy) ? body.reservableBy.map(String) : (existingRes?.reservableBy ?? ["*"]),
+      maxMinutes: typeof body.maxMinutes === "number" ? body.maxMinutes : (existingRes?.maxMinutes ?? null),
+      assetId: optStr(body.assetId) ?? existingRes?.assetId ?? null,
+    });
+    const provision = provisionPrincipal(account);
+    return c.json({ resource: resView(row), provision }, existingRes ? 200 : 201);
+  });
+
+  app.delete("/resources/:u", (c) => {
+    const bad = requireSqlite(c); if (bad) return bad;
+    return sqlite.deleteResource(c.req.param("u")) ? c.body(null, 204) : fail(c, 404, "no such resource");
+  });
+
+  for (const [verb, accept] of [["approve", true], ["decline", false]] as const) {
+    app.post(`/resources/:u/bookings/:uid/${verb}`, (c) => {
+      const bad = requireSqlite(c); if (bad) return bad;
+      const r = resolveBooking(c.req.param("u"), decodeURIComponent(c.req.param("uid")), accept);
+      return r.ok ? c.json({ ok: true }) : fail(c, 404, r.reason ?? "failed");
+    });
+  }
+
   app.all("*", (c) => c.json({ error: "no such admin route" }, 404));
+
   return app;
 }

@@ -33,13 +33,14 @@
 // level (RECURRENCE-ID) replies are out of scope: master component only.
 
 import { loadAccounts, type Account } from "./auth.js";
+import { decideBooking, resourceForAddress, type ResourceRow } from "./resource.js";
 import {
   attendeesOf, buildReplyCalendar, dtstampOf, firstUid, markCancelled, normAddr,
-  organizerAddress, parseCalendar, restamp, stripMethod, withMethod,
+  organizerAddress, parseCalendar, restamp, setAttendeePartstat, stripMethod, withMethod,
 } from "./ical.js";
 import {
   applyPartstatReply, createCalendar, deleteEvent, eventsWithUid, findEventsByUid,
-  getCalendar, getEvent, listEvents, putEvent, type CalendarMeta, type StoredEvent,
+  getCalendar, getEvent, listEvents, putEvent, storeBackend, type CalendarMeta, type StoredEvent,
 } from "./store.js";
 
 export const INBOX_ID = "inbox";
@@ -234,6 +235,44 @@ export function isOrganizerDirectWrite(actor: Account, meta: CalendarMeta, conte
   return attendeesOf(content).some((a) => a.address === ownerAddr);
 }
 
+// A resource answers for itself: decide (policy + atomic conflict check),
+// keep or drop its copy, tell the organizer (REPLY in the inbox) and record
+// the outcome on the master like any attendee reply.
+function handleResourceInvite(ctx: SchedContext, res: ResourceRow, acct: Account, content: string): void {
+  const cal = ensureDefaultCalendar(acct);
+  const decision = decideBooking(res, ctx.organizer.username, ctx.uid, stripMethod(content), cal, copyFileName(ctx.uid));
+  if (decision.partstat === "DECLINED") removeCopies(acct, ctx.uid); // an earlier accepted slot is released
+  if (decision.partstat === "TENTATIVE" && res.approver && findAccountByName(res.approver)) {
+    deliverToInbox(res.approver, "REQUEST", ctx.uid, withMethod(content, "REQUEST"));
+  }
+  deliverToInbox(ctx.organizer.username, "REPLY", ctx.uid, buildReplyCalendar(content, res.address, decision.partstat));
+  applyReplyToMasters(ctx, res.address, decision.partstat);
+}
+
+function findAccountByName(username: string): Account | null {
+  return loadAccounts().find((a) => a.username === username) ?? null;
+}
+
+// Approver's decision on a held (TENTATIVE) booking. Used by the admin plane.
+export function resolveBooking(resource: string, uid: string, accept: boolean): { ok: boolean; reason?: string } {
+  const acct = findAccountByName(resource);
+  const cal = acct ? getCalendar(resource, "default") : null;
+  if (!acct || !cal) return { ok: false, reason: "no-such-resource" };
+  const held = eventsWithUid(cal, uid)[0];
+  if (!held) return { ok: false, reason: "no-held-booking" };
+  const addr = addressOfAccount(acct);
+  const org = organizerAddress(held.content);
+  const organizer = org ? accountForAddress(org) : null;
+  if (!organizer) return { ok: false, reason: "organizer-not-local" };
+  const ctx: SchedContext = { uid, organizerAddr: org as string, organizer };
+  const partstat = accept ? "ACCEPTED" : "DECLINED";
+  if (accept) putEvent(cal, held.file, setAttendeePartstat(held.content, addr, partstat));
+  else removeCopies(acct, uid);
+  deliverToInbox(organizer.username, "REPLY", uid, buildReplyCalendar(held.content, addr, partstat));
+  applyReplyToMasters(ctx, addr, partstat);
+  return { ok: true };
+}
+
 function applyReplyToMasters(
   ctx: SchedContext, attendeeAddr: string, partstat: string,
   skip?: { owner: string; calId: string; file: string },
@@ -268,6 +307,8 @@ export function onEventPut(
         if (att.scheduleAgent !== "SERVER") continue;
         const acct = accountForAddress(att.address);
         if (!acct || acct.username === ctx.organizer.username) continue;
+        const res = storeBackend() === "sqlite" ? resourceForAddress(att.address) : null;
+        if (res) { handleResourceInvite(ctx, res, acct, newContent); continue; }
         deliverRequest(acct, ctx.uid, newContent);
       }
       for (const old of oldAtts) {

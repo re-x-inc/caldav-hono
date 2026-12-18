@@ -43,6 +43,7 @@ const SUITES: Suite[] = [
   { name: "verify-driver-write", script: "dist/scripts/verify-driver-write.js", kind: "self" },
   { name: "verify-offer-dedupe", script: "dist/scripts/verify-offer-dedupe.js", kind: "self" },
   { name: "verify-oidc", script: "dist/scripts/verify-oidc.js", kind: "self" },
+  { name: "verify-resource", script: "dist/scripts/verify-resource.js", kind: "self" },
 ];
 
 interface SuiteResult { name: string; ok: boolean; pass: number; fail: number; ms: number; note: string; }

@@ -24,8 +24,9 @@ import {
 import {
   createCalendar, deleteCalendar, deleteEvent, eventsWithUid, getCalendar, getEvent,
   journalSince, listCalendars, listEvents, parseSyncToken, putEvent,
-  sharedCalendars, syncToken, updateCalendar, type CalendarMeta, type StoredEvent,
+  sharedCalendars, storeBackend, syncToken, updateCalendar, type CalendarMeta, type StoredEvent,
 } from "./store.js";
+import { getResource, putEventUnlessConflict } from "./store-sqlite.js";
 import {
   allHrefTexts, davError, esc, expandRange, multistatus, reportKind,
   tagText, timeRange, wantsCalendarData, type DavResponse,
@@ -283,6 +284,16 @@ function handlePut(c: Context, account: Account, info: PathInfo, body: string) {
       return xml(c, davError("<C:no-uid-conflict/>", `UID already used by ${sameUid[0].file}`), 403);
     }
     for (const ev of sameUid) deleteEvent(meta, ev.file);
+  }
+  // A resource's booking calendar never takes an overlapping direct write
+  // (bookings arrive as invitations; this covers writers with an ACL grant).
+  if (storeBackend() === "sqlite" && meta.id === "default" && getResource(meta.owner)) {
+    const r = putEventUnlessConflict(meta, info.file, body, uid);
+    if ("conflicts" in r) {
+      return xml(c, davError("<C:no-double-booking/>", "resource already booked for that time"), 409);
+    }
+    onEventPut(account, meta, info.file, existing?.content ?? null, body);
+    return c.body(null, existing ? 204 : 201, { ETag: r.stored.etag, DAV: DAV_HEADER });
   }
   const stored = putEvent(meta, info.file, body);
   onEventPut(account, meta, info.file, existing?.content ?? null, body);
