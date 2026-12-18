@@ -20,6 +20,12 @@
 //   POST   /admin/principals/:u/password -> {password}   (issue / reset)
 //   POST   /admin/principals/:u/provision -> {provision} (initial calendar set, idempotent)
 //   DELETE /admin/principals/:u         (principal + owned calendars + grants)
+//   GET    /admin/resources
+//   PUT    /admin/resources/:u   {cutype: ROOM|RESOURCE, displayName?, capacity?, location?, features?,
+//                                 approval?: none|approver, approver?, reservableBy?: ["*"|username], maxMinutes?, assetId?}
+//                                 creates the res-NNN principal (no login) + its booking calendar when absent
+//   DELETE /admin/resources/:u   (resource row only; the principal stays)
+//   POST   /admin/resources/:u/bookings/:uid/approve | /decline   (approval=approver)
 //   GET    /admin/principals/:u/calendars
 //   PUT    /admin/calendars/:owner/:cal/acl/:u   {access: "read"|"write"}
 //   DELETE /admin/calendars/:owner/:cal/acl/:u
@@ -34,9 +40,10 @@ import type { Context } from "hono";
 import { generatePassword, hashPassword, type Account } from "./auth.js";
 import { isAdminToken, oidcAdminConfigured, verifyBearer } from "./oidc.js";
 import {
-  KINDS, USERNAME_RE, allocateUsername, defaultEmail, kindOf, provisionPrincipal,
+  KINDS, SVC_FILE_PREFIX, USERNAME_RE, allocateUsername, defaultEmail, kindOf, provisionPrincipal,
   type PrincipalKind,
 } from "./provision.js";
+import { resolveBooking } from "./scheduling.js";
 import { getCalendar, listCalendars, storeBackend, updateCalendar, type CalendarMeta } from "./store.js";
 import * as sqlite from "./store-sqlite.js";
 
@@ -102,7 +109,7 @@ function publicView(a: Account) {
 function calendarView(m: CalendarMeta) {
   return {
     owner: m.owner, id: m.id, displayname: m.displayname, color: m.color,
-    readers: m.readers, writers: m.writers, seq: m.seq,
+    readers: m.readers, writers: m.writers, writerPrefixes: m.writerPrefixes ?? {}, seq: m.seq,
   };
 }
 
@@ -154,7 +161,7 @@ export function createAdminApp(): Hono {
     let username = optStr(body.username);
     const kind = optStr(body.kind) as PrincipalKind | undefined;
     if (username) {
-      if (!USERNAME_RE.test(username)) return fail(c, 400, "username must look like ops-001 / emp-001 / drv-001");
+      if (!USERNAME_RE.test(username)) return fail(c, 400, "username must look like ops-001 / emp-001 / drv-001 / svc-001");
     } else {
       if (!kind || !KINDS.includes(kind)) return fail(c, 400, `kind must be one of ${KINDS.join(", ")} (or give username)`);
       username = allocateUsername(kind, sqlite.knownUsernames());
@@ -219,7 +226,12 @@ export function createAdminApp(): Hono {
   app.post("/principals/:u/enable", (c) => {
     const bad = requireSqlite(c); if (bad) return bad;
     const updated = sqlite.updatePrincipal(c.req.param("u"), { status: "active" });
-    return updated ? c.json({ principal: publicView(updated) }) : fail(c, 404, "no such principal");
+    if (!updated) return fail(c, 404, "no such principal");
+    // Grants are only handed to active accounts; catch up on what was
+    // missed while stopped (additive, idempotent).
+    const k = kindOf(updated.username);
+    if (k === "svc" || k === "drv") provisionPrincipal(updated);
+    return c.json({ principal: publicView(updated) });
   });
 
   app.post("/principals/:u/password", (c) => {
@@ -256,10 +268,19 @@ export function createAdminApp(): Hono {
     const u = c.req.param("u");
     if (!sqlite.getPrincipal(u)) return fail(c, 404, "no such principal");
     if (u === meta.owner) return fail(c, 400, "owner already has full access");
-    const access = optStr((await bodyOf(c)).access);
+    const aclBody = await bodyOf(c);
+    const access = optStr(aclBody.access);
     if (access !== "read" && access !== "write") return fail(c, 400, 'access must be "read" or "write"');
     meta.readers = meta.readers.filter((x) => x !== u);
     meta.writers = meta.writers.filter((x) => x !== u);
+    const prefixIn = optStr(aclBody.prefix);
+    if (prefixIn !== undefined && (prefixIn.includes("/") || prefixIn.length > 100)) return fail(c, 400, "prefix must not contain / (max 100 chars)");
+    // A svc writer is always confined; others only if a prefix is given.
+    const prefix = access === "write" ? (prefixIn || (kindOf(u) === "svc" ? SVC_FILE_PREFIX : "")) : "";
+    const prefixes = { ...(meta.writerPrefixes ?? {}) };
+    delete prefixes[u];
+    if (prefix) prefixes[u] = prefix;
+    meta.writerPrefixes = prefixes;
     if (access === "read") meta.readers = [...meta.readers, u].sort();
     else meta.writers = [...meta.writers, u].sort();
     updateCalendar(meta);
@@ -273,10 +294,65 @@ export function createAdminApp(): Hono {
     const u = c.req.param("u");
     meta.readers = meta.readers.filter((x) => x !== u);
     meta.writers = meta.writers.filter((x) => x !== u);
+    if (meta.writerPrefixes) delete meta.writerPrefixes[u];
     updateCalendar(meta);
     return c.json({ calendar: calendarView(meta) });
   });
 
+  // --- resources (rooms / equipment) ---------------------------------------------------
+  const resView = (r: sqlite.ResourceRow) => ({ ...r, type: r.cutype === "ROOM" ? "location" : "resource" });
+
+  app.get("/resources", (c) => {
+    const bad = requireSqlite(c); if (bad) return bad;
+    return c.json({ resources: sqlite.listResources().map(resView) });
+  });
+
+  app.put("/resources/:u", async (c) => {
+    const bad = requireSqlite(c); if (bad) return bad;
+    const username = c.req.param("u");
+    if (!/^res-\d{3,}$/.test(username)) return fail(c, 400, "resource username must look like res-001");
+    const body = await bodyOf(c);
+    const cutype = optStr(body.cutype) ?? "ROOM";
+    if (cutype !== "ROOM" && cutype !== "RESOURCE") return fail(c, 400, "cutype must be ROOM or RESOURCE");
+    const approval = optStr(body.approval) ?? "none";
+    if (approval !== "none" && approval !== "approver") return fail(c, 400, "approval must be none or approver");
+    const approver = optStr(body.approver) ?? null;
+    if (approval === "approver" && !(approver && sqlite.getPrincipal(approver))) return fail(c, 400, "approval=approver needs an existing approver principal");
+    let account = sqlite.getPrincipal(username);
+    if (!account) {
+      const email = optStr(body.email) || defaultEmail(username);
+      if (sqlite.listPrincipals().some((a) => (a.email ?? "").toLowerCase() === email.toLowerCase())) return fail(c, 409, "email already used");
+      account = sqlite.createPrincipal({ username, email, displayName: optStr(body.displayName) || username, passwordHash: null, status: "active", oidcSubject: null });
+    }
+    const existingRes = sqlite.getResource(username);
+    const row = sqlite.putResource({
+      username, address: `mailto:${(account.email ?? "").toLowerCase()}`, cutype,
+      capacity: typeof body.capacity === "number" ? body.capacity : (existingRes?.capacity ?? null),
+      location: optStr(body.location) ?? existingRes?.location ?? null,
+      features: Array.isArray(body.features) ? body.features.map(String) : (existingRes?.features ?? []),
+      approval, approver,
+      reservableBy: Array.isArray(body.reservableBy) ? body.reservableBy.map(String) : (existingRes?.reservableBy ?? ["*"]),
+      maxMinutes: typeof body.maxMinutes === "number" ? body.maxMinutes : (existingRes?.maxMinutes ?? null),
+      assetId: optStr(body.assetId) ?? existingRes?.assetId ?? null,
+    });
+    const provision = provisionPrincipal(account);
+    return c.json({ resource: resView(row), provision }, existingRes ? 200 : 201);
+  });
+
+  app.delete("/resources/:u", (c) => {
+    const bad = requireSqlite(c); if (bad) return bad;
+    return sqlite.deleteResource(c.req.param("u")) ? c.body(null, 204) : fail(c, 404, "no such resource");
+  });
+
+  for (const [verb, accept] of [["approve", true], ["decline", false]] as const) {
+    app.post(`/resources/:u/bookings/:uid/${verb}`, (c) => {
+      const bad = requireSqlite(c); if (bad) return bad;
+      const r = resolveBooking(c.req.param("u"), decodeURIComponent(c.req.param("uid")), accept);
+      return r.ok ? c.json({ ok: true }) : fail(c, 404, r.reason ?? "failed");
+    });
+  }
+
   app.all("*", (c) => c.json({ error: "no such admin route" }, 404));
+
   return app;
 }

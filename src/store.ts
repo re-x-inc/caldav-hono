@@ -31,6 +31,10 @@ export interface CalendarMeta {
   color: string | null;
   readers: string[]; // usernames with read-only access (besides owner)
   writers: string[]; // usernames with write access (besides owner)
+  // Optional per-writer file-name prefix. A non-owner writer listed here may
+  // only PUT/DELETE/MOVE files (and PUT UIDs) starting with its prefix.
+  // Writers without an entry are unrestricted. Never applies to the owner.
+  writerPrefixes?: Record<string, string>;
   seq: number;
 }
 

@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS calendars (
 CREATE TABLE IF NOT EXISTS calendar_acl (
   owner TEXT NOT NULL, cal_id TEXT NOT NULL, username TEXT NOT NULL,
   access TEXT NOT NULL CHECK (access IN ('read','write')),
+  prefix TEXT,
   PRIMARY KEY (owner, cal_id, username)
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -94,6 +95,17 @@ CREATE TABLE IF NOT EXISTS occurrences (
 CREATE INDEX IF NOT EXISTS idx_occurrences_range
   ON occurrences(owner, cal_id, dtstart_ms, dtend_ms);
 CREATE INDEX IF NOT EXISTS idx_occurrences_href ON occurrences(href);
+-- Resource calendars (rooms / equipment): booking policy per resource
+-- principal. address is the normalized calendar-user address (mailto:...).
+-- Name/capacity/location definitions are owned by the asset ledger (asset_id).
+CREATE TABLE IF NOT EXISTS resources (
+  username TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE,
+  cutype TEXT NOT NULL DEFAULT 'ROOM' CHECK (cutype IN ('ROOM','RESOURCE')),
+  capacity INTEGER, location TEXT, features TEXT,
+  approval TEXT NOT NULL DEFAULT 'none' CHECK (approval IN ('none','approver')),
+  approver TEXT, reservable_by TEXT NOT NULL DEFAULT '*',
+  max_minutes INTEGER, asset_id TEXT
+);
 `;
 
 function db(): DatabaseSync {
@@ -105,6 +117,7 @@ function db(): DatabaseSync {
   d.exec("PRAGMA busy_timeout=5000");
   d.exec(SCHEMA);
   upgradePrincipalsTable(d);
+  upgradeAclTable(d);
   dbInstance = d;
   seedPrincipalsFromFile();
   // Empty DB in a data dir that still holds the file-store layout: import
@@ -146,6 +159,12 @@ function upgradePrincipalsTable(d: DatabaseSync): void {
   // Deleted usernames are remembered so ID allocation never hands a
   // number out twice (old ATTENDEE lines and journals may still name it).
   d.exec("CREATE TABLE IF NOT EXISTS principal_tombstones (username TEXT PRIMARY KEY, deleted_at TEXT NOT NULL)");
+}
+
+// Databases created before writer file-name prefixes have no prefix column.
+function upgradeAclTable(d: DatabaseSync): void {
+  const cols = (d.prepare("PRAGMA table_info(calendar_acl)").all() as unknown as { name: string }[]).map((c) => c.name);
+  if (!cols.includes("prefix")) d.exec("ALTER TABLE calendar_acl ADD COLUMN prefix TEXT");
 }
 
 // --- principals ----------------------------------------------------------------
@@ -324,9 +343,12 @@ interface CalRow {
 
 function metaOf(d: DatabaseSync, row: CalRow): CalendarMeta {
   const acl = d.prepare(
-    "SELECT username, access FROM calendar_acl WHERE owner=? AND cal_id=? ORDER BY username",
-  ).all(row.owner, row.id) as unknown as { username: string; access: string }[];
+    "SELECT username, access, prefix FROM calendar_acl WHERE owner=? AND cal_id=? ORDER BY username",
+  ).all(row.owner, row.id) as unknown as { username: string; access: string; prefix: string | null }[];
+  const writerPrefixes: Record<string, string> = {};
+  for (const a of acl) if (a.access === "write" && a.prefix) writerPrefixes[a.username] = a.prefix;
   return {
+    writerPrefixes,
     id: row.id, owner: row.owner, displayname: row.displayname,
     color: row.color, seq: row.seq,
     readers: acl.filter((a) => a.access === "read").map((a) => a.username),
@@ -337,10 +359,10 @@ function metaOf(d: DatabaseSync, row: CalRow): CalendarMeta {
 function writeAcl(d: DatabaseSync, meta: CalendarMeta): void {
   d.prepare("DELETE FROM calendar_acl WHERE owner=? AND cal_id=?").run(meta.owner, meta.id);
   const ins = d.prepare(
-    "INSERT INTO calendar_acl(owner,cal_id,username,access) VALUES(?,?,?,?)",
+    "INSERT INTO calendar_acl(owner,cal_id,username,access,prefix) VALUES(?,?,?,?,?)",
   );
-  for (const u of meta.readers) ins.run(meta.owner, meta.id, u, "read");
-  for (const u of meta.writers) ins.run(meta.owner, meta.id, u, "write");
+  for (const u of meta.readers) ins.run(meta.owner, meta.id, u, "read", null);
+  for (const u of meta.writers) ins.run(meta.owner, meta.id, u, "write", meta.writerPrefixes?.[u] ?? null);
 }
 
 export function getCalendar(owner: string, calId: string): CalendarMeta | null {
@@ -565,10 +587,13 @@ export function applyPartstatReply(
     if (!row) return { applied: false, reason: "not-found" };
     const mine = attendeesOf(row.content).find((a) => a.address === addr);
     if (!mine) return { applied: false, reason: "not-attendee" };
-    if (partstat === "ACCEPTED" && mine.partstat !== "ACCEPTED") {
+    // A resource's acceptance is not a competing claim (room + person both accept).
+    const isResource = d.prepare("SELECT 1 FROM resources WHERE address=?").get(addr) !== undefined;
+    if (partstat === "ACCEPTED" && mine.partstat !== "ACCEPTED" && !isResource) {
       const claim = d.prepare(
         "UPDATE event_attendees SET partstat='ACCEPTED' WHERE href=? AND attendee=? " +
-        "AND NOT EXISTS (SELECT 1 FROM event_attendees WHERE href=? AND partstat='ACCEPTED' AND attendee<>?)",
+        "AND NOT EXISTS (SELECT 1 FROM event_attendees WHERE href=? AND partstat='ACCEPTED' AND attendee<>? " +
+        "AND attendee NOT IN (SELECT address FROM resources))",
       ).run(href, addr, href, addr);
       if (claim.changes === 0) return { applied: false, reason: "already-accepted" };
     }
@@ -576,6 +601,110 @@ export function applyPartstatReply(
     return { applied: true, stored };
   });
 }
+
+// --- resources (rooms / equipment) -------------------------------------------
+
+export interface ResourceRow {
+  username: string;
+  address: string; // normalized mailto:
+  cutype: "ROOM" | "RESOURCE";
+  capacity: number | null;
+  location: string | null;
+  features: string[];
+  approval: "none" | "approver";
+  approver: string | null; // username that approves (approval=approver)
+  reservableBy: string[]; // usernames, or ["*"] for everyone
+  maxMinutes: number | null;
+  assetId: string | null; // ledger (台帳) asset id; the ledger owns the definition
+}
+
+interface ResourceDbRow {
+  username: string; address: string; cutype: string; capacity: number | null;
+  location: string | null; features: string | null; approval: string;
+  approver: string | null; reservable_by: string; max_minutes: number | null;
+  asset_id: string | null;
+}
+
+function resourceOf(r: ResourceDbRow): ResourceRow {
+  return {
+    username: r.username, address: r.address, cutype: r.cutype as ResourceRow["cutype"],
+    capacity: r.capacity, location: r.location,
+    features: r.features ? (JSON.parse(r.features) as string[]) : [],
+    approval: r.approval as ResourceRow["approval"], approver: r.approver,
+    reservableBy: r.reservable_by.split(",").map((x) => x.trim()).filter(Boolean),
+    maxMinutes: r.max_minutes, assetId: r.asset_id,
+  };
+}
+
+const RES_COLS = "username,address,cutype,capacity,location,features,approval,approver,reservable_by,max_minutes,asset_id";
+
+export function listResources(): ResourceRow[] {
+  return (db().prepare(`SELECT ${RES_COLS} FROM resources ORDER BY username`).all() as unknown as ResourceDbRow[]).map(resourceOf);
+}
+
+export function getResource(username: string): ResourceRow | null {
+  const r = db().prepare(`SELECT ${RES_COLS} FROM resources WHERE username=?`).get(username) as unknown as ResourceDbRow | undefined;
+  return r ? resourceOf(r) : null;
+}
+
+export function getResourceByAddress(address: string): ResourceRow | null {
+  const r = db().prepare(`SELECT ${RES_COLS} FROM resources WHERE address=?`)
+    .get(address.trim().toLowerCase()) as unknown as ResourceDbRow | undefined;
+  return r ? resourceOf(r) : null;
+}
+
+export function putResource(r: ResourceRow): ResourceRow {
+  db().prepare(
+    `INSERT INTO resources(${RES_COLS}) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(username) DO UPDATE SET ` +
+    "address=excluded.address, cutype=excluded.cutype, capacity=excluded.capacity, location=excluded.location, " +
+    "features=excluded.features, approval=excluded.approval, approver=excluded.approver, " +
+    "reservable_by=excluded.reservable_by, max_minutes=excluded.max_minutes, asset_id=excluded.asset_id",
+  ).run(
+    r.username, r.address.trim().toLowerCase(), r.cutype, r.capacity, r.location,
+    JSON.stringify(r.features), r.approval, r.approver, r.reservableBy.join(",") || "*",
+    r.maxMinutes, r.assetId,
+  );
+  return getResource(r.username) as ResourceRow;
+}
+
+export function deleteResource(username: string): boolean {
+  return db().prepare("DELETE FROM resources WHERE username=?").run(username).changes > 0;
+}
+
+// --- double-booking guard ----------------------------------------------------------
+
+export interface Conflict { uid: string | null; startMs: number; endMs: number }
+
+// Busy occurrences in one calendar overlapping [startMs, endMs), ignoring
+// transparent/cancelled rows and the event with `exceptUid` (so a change to
+// an existing booking never conflicts with itself).
+export function findOverlaps(owner: string, calId: string, startMs: number, endMs: number, exceptUid: string | null): Conflict[] {
+  const rows = db().prepare(
+    "SELECT uid,dtstart_ms,dtend_ms FROM occurrences WHERE owner=? AND cal_id=? " +
+    "AND transparent=0 AND cancelled=0 AND dtstart_ms<? AND dtend_ms>? " +
+    "AND (uid IS NULL OR ? IS NULL OR uid<>?) ORDER BY dtstart_ms LIMIT 20",
+  ).all(owner, calId, endMs, startMs, exceptUid, exceptUid) as unknown as
+    { uid: string | null; dtstart_ms: number; dtend_ms: number }[];
+  return rows.map((r) => ({ uid: r.uid, startMs: r.dtstart_ms, endMs: r.dtend_ms }));
+}
+
+// Check-then-write in one transaction: either every busy occurrence of
+// `content` is free in this calendar (ignoring the same UID) and the event is
+// stored, or nothing is written and the first conflicts are returned.
+export function putEventUnlessConflict(
+  meta: CalendarMeta, file: string, content: string, uid: string,
+): { stored: StoredEvent } | { conflicts: Conflict[] } {
+  return tx(() => {
+    const expansion = expandCalendar(content, null, null);
+    for (const occ of expansion.occurrences) {
+      if (occ.transparent || occ.cancelled) continue;
+      const hits = findOverlaps(meta.owner, meta.id, occ.start.getTime(), occ.end.getTime(), uid);
+      if (hits.length > 0) return { conflicts: hits };
+    }
+    return { stored: putEventTx(meta, file, content) };
+  });
+}
+
 
 // --- migration from the file store -------------------------------------------
 
