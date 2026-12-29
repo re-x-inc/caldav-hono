@@ -2,7 +2,7 @@
 // verification suite against an isolated, throwaway server and reports
 // one exit code.
 //
-//   npm run verify:e2e          # = tsc && node dist/scripts/verify-e2e.js
+//   pnpm run verify:e2e          # = tsc && node dist/scripts/verify-e2e.js
 //
 // What it does:
 //  1. temp dir; isolated child server on a free 127.0.0.1 port
@@ -58,7 +58,7 @@ const secs = (ms: number) => (ms / 1000).toFixed(1) + "s";
 
 for (const s of SUITES) {
   if (!existsSync(s.script)) {
-    console.error(`[e2e] missing ${s.script}: run tsc first (npm run verify:e2e does)`);
+    console.error(`[e2e] missing ${s.script}: run tsc first (pnpm run verify:e2e does)`);
     process.exit(2);
   }
 }

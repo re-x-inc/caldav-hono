@@ -497,7 +497,7 @@ export function createApp(): Hono {
       return c.redirect("/dav/cal/", 307);
     }
     if (loadAccounts().length === 0) {
-      return c.text("no accounts configured: run npm run seed\n", 503);
+      return c.text("no accounts configured: run pnpm run seed\n", 503);
     }
     const authHeader = c.req.header("Authorization");
     const account =

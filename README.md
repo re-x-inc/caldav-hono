@@ -8,27 +8,27 @@ servers served only as behavioral references.
 ## Run
 
 ```sh
-npm install
-npm run seed     # creates config/accounts.local.json (0600) + the built-in starter calendar set
-npm start        # http://0.0.0.0:5232 (PORT / HOST env to override)
-npm run verify   # discovery/CRUD/calendar-query/sync-collection/permissions
-npm run offer    # offer flow replay (direct write -> ACCEPTED -> stage move)
-npm run verify-recurrence  # recurrence expansion + free-busy (needs server up)
-npm run verify-oidc  # OIDC Bearer checks vs. a local test issuer (self-contained)
-npm run verify-scheduling  # same-server scheduling round trip + Part C SQL (self-contained, SQLite)
-npm run migrate   # one-shot file store -> SQLite import (idempotent, cross-checks counts)
-npm run offer-queries  # Part C offer searches as SQL (--driver/--start/--end/--now)
-npm run verify-admin   # admin plane: provisioning, OIDC subject map, disable/delete (self-contained)
-npm run verify-offer-dedupe  # one resource per offer UID + inbox policy (self-contained)
-npm run verify:e2e  # all of the above in one go against an isolated throwaway server (CI entry)
+pnpm install
+pnpm run seed     # creates config/accounts.local.json (0600) + the built-in starter calendar set
+pnpm start        # http://0.0.0.0:5232 (PORT / HOST env to override)
+pnpm run verify   # discovery/CRUD/calendar-query/sync-collection/permissions
+pnpm run offer    # offer flow replay (direct write -> ACCEPTED -> stage move)
+pnpm run verify-recurrence  # recurrence expansion + free-busy (needs server up)
+pnpm run verify-oidc  # OIDC Bearer checks vs. a local test issuer (self-contained)
+pnpm run verify-scheduling  # same-server scheduling round trip + Part C SQL (self-contained, SQLite)
+pnpm run migrate   # one-shot file store -> SQLite import (idempotent, cross-checks counts)
+pnpm run offer-queries  # Part C offer searches as SQL (--driver/--start/--end/--now)
+pnpm run verify-admin   # admin plane: provisioning, OIDC subject map, disable/delete (self-contained)
+pnpm run verify-offer-dedupe  # one resource per offer UID + inbox policy (self-contained)
+pnpm run verify:e2e  # all of the above in one go against an isolated throwaway server (CI entry)
 ```
 
-One command for CI (Zuul check/gate shape): `npm run verify:e2e` builds
+One command for CI (Zuul check/gate shape): `pnpm run verify:e2e` builds
 once (`tsc`, which is also the type check), seeds and starts an isolated
 server (temp dir, free 127.0.0.1 port, SQLite; never the running
 instance), runs every suite above from `dist/` in order, prints a
 per-suite PASS/FAIL table and exits 1 if any suite fails. Needs only
-`npm ci` beforehand; no network access at run time. `CALDAV_E2E_KEEP=1`
+`pnpm install --frozen-lockfile` beforehand; no network access at run time. `CALDAV_E2E_KEEP=1`
 keeps the temp dir on failure, `CALDAV_E2E_SUITE_TIMEOUT_MS` caps each
 suite (default 600000), `CALDAV_E2E_ONLY=a,b` runs a subset.
 
@@ -44,7 +44,7 @@ built-in `node:sqlite`) or `file` (the original layout, one `.ics` file
 per resource under `data/`; the rollback path). Handlers only talk to
 `src/store.ts`; the SQLite backend lives in `src/store-sqlite.ts`.
 Opening an empty SQLite database in a data dir that still holds the
-file layout imports it once (same as `npm run migrate`), preserving seq
+file layout imports it once (same as `pnpm run migrate`), preserving seq
 numbers and journal so existing sync-tokens stay valid. `CALDAV_DATA`
 relocates the data dir, `CALDAV_ACCOUNTS` the accounts file.
 
@@ -84,7 +84,7 @@ unauthenticated.
 | GET | `/admin/principals/:u/calendars` | owned calendars with readers/writers |
 | PUT / DELETE | `/admin/calendars/:owner/:cal/acl/:u` | PUT `{access: "read"\|"write"}` grants, DELETE revokes |
 
-Built-in starter calendar set (applied by `provision` and by `npm run
+Built-in starter calendar set (applied by `provision` and by `pnpm run
 seed`): every principal gets `default` and the schedule `inbox`;
 `ops-xxx` gets `stage-request` / `stage-booked` / `stage-dispatched`
 readable by every emp/drv and reads every driver's `avail`; `drv-xxx`
@@ -161,7 +161,7 @@ is logged as one `audit` line on stdout.
   attendee's default calendar instead of adding a copy, and an
   organizer direct-writing their own invitation into an attendee's
   calendar (the legacy direct-write offer path, still used by
-  `npm run offer`) replaces the server-delivered copy. Anyone else
+  `pnpm run offer`) replaces the server-delivered copy. Anyone else
   putting a second resource with an existing UID gets 403
   `CALDAV:no-uid-conflict`.
 - Inbox policy: the schedule-inbox is reachable only through
@@ -195,7 +195,7 @@ is never baked into scopes. Keys are cached
 (5 min) and refetched on unknown `kid`, so IdP key rotation needs
 no restart. A subject with no map entry fails authentication.
 Basic auth keeps working alongside Bearer (verification environments
-and app passwords). `npm run verify-oidc` exercises this against a
+and app passwords). `pnpm run verify-oidc` exercises this against a
 local test issuer.
 
 ## Known limitations
