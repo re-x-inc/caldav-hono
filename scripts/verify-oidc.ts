@@ -7,7 +7,7 @@
 //  - IdP key rotation: a token signed with the new key passes
 // Self-contained: starts the test issuer and a caldav-hono child
 // server on ephemeral ports, then tears both down. Rerunnable.
-// Requires seeded accounts (npm run seed). Basic regression is
+// Requires seeded accounts (pnpm run seed). Basic regression is
 // covered by scripts/verify.ts and scripts/offer-flow.ts.
 
 import { spawn, type ChildProcess } from "node:child_process";
